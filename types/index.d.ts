@@ -97,6 +97,8 @@ declare module 'claude-code' {
       live: Shaped<Live>
       project: Shaped<ProjectTotals>
       model: string
+      effort: string
+      fast: boolean
       now: number
     }
   }

@@ -1,0 +1,30 @@
+╭────────────────────────────────────────╮
+│ Progress                               │
+│ Model                         Opus 5.5 │
+│ $4 in · $20 out · $0.2 cache / 1M      │
+│ Effort                          medium │
+│ Sets how many tokens Claude spends,    │
+│ not their price. Already in the cost.  │
+│ Context in use                  390.5K │
+│                                        │
+│  ✓   Research            Done · 4m 10s │
+│  │                                     │
+│  ○   Plan                            — │
+│  │                                     │
+│  ✓   Build              Done · 44m 45s │
+│  │                                     │
+│  ✓   Test               Done · 12m 36s │
+│  │                                     │
+│  ✓   Ship                 Done · 1m 6s │
+│                                        │
+│ Time spent                      1h 33m │
+│ Claude working                   1h 5m │
+│ AI cost (estimate)        about $13.59 │
+│ At API list prices, not your bill.     │
+│ Tokens                           35.6M │
+│ in 3.5K · out 182.2K · cache 35.5M     │
+│ By model                               │
+│ Opus 5.5                  35.6M $13.59 │
+│ Haiku 5.5                 1.5K $0.0003 │
+╰────────────────────────────────────────╯
+Price check: Claude Code's ledger says $13.59; tokens x list prices = $13.59 (tokens from the ledger).

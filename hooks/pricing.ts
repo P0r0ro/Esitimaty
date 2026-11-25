@@ -57,6 +57,16 @@ export const PRICES: Record<string, Rates> = {
 }
 
 /**
+ * Fast mode: faster output at premium prices, 2x every rate of the model
+ * (pricing page: Opus 5.5 $8 in / $40 out against $4 / $20). Tokens a request
+ * answered in fast mode are kept under the model id with this suffix.
+ */
+export const FAST_MULTIPLIER = 2
+export const FAST_SUFFIX = '@fast'
+export const isFastId = (model: string) => model.endsWith(FAST_SUFFIX)
+export const fastId = (model: string) => (isFastId(model) ? model : model + FAST_SUFFIX)
+
+/**
  * The price-table key of a model as any part of Claude Code names it:
  * `claude-opus-5-5`, `claude-haiku-4-5-20251001`, `claude-opus-4-20250514`,
  * `Opus 5.5`, `opus[1m]`, `us.anthropic.claude-sonnet-4-6`.
@@ -69,14 +79,19 @@ export function modelKey(model: string): string | undefined {
   return PRICES[key] ? key : undefined
 }
 
+/** A model's rates; at fast-mode prices for an id that ends in FAST_SUFFIX. */
 export function ratesFor(model: string): Rates | undefined {
   const key = modelKey(model)
-  return key ? PRICES[key] : undefined
+  const r = key ? PRICES[key] : undefined
+  if (!r || !isFastId(model)) return r
+  const m = FAST_MULTIPLIER
+  return { ...r, input: r.input * m, output: r.output * m, cacheWrite: r.cacheWrite * m, cacheRead: r.cacheRead * m }
 }
 
 /** A friendly name for any model string; the string itself when unknown. */
 export function displayName(model: string): string {
-  return ratesFor(model)?.name ?? model.replace(/^claude-/, '')
+  const name = ratesFor(model)?.name ?? model.replace(FAST_SUFFIX, '').replace(/^claude-/, '')
+  return isFastId(model) ? `${name} fast` : name
 }
 
 /** What these tokens cost at the model's list price; undefined for an unknown model. */

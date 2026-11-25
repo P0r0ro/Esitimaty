@@ -10,6 +10,7 @@
 
 A **project monitor for Claude Code** that estimates what a piece of work took: a project, a tool, a mod or a bug fix. It shows:
 - **which model** is working, and what it charges
+- **which effort level** it's running at, and whether **fast mode** is on
 - **which phases** the work went through, and how long each took
 - **time spent**, and how much of it Claude was actually working
 - **what it would cost** at API prices, split by model
@@ -23,6 +24,10 @@ It runs right in your terminal.
 │ Progress                        idle │
 │ Model                       Opus 5.5 │
 │ $4 in · $20 out · $0.20 cache / 1M   │
+│ Effort                        medium │
+│ Sets how many tokens Claude spends,  │
+│ not their price. They are already in │
+│ the cost.                            │
 │                                      │
 │  ✓   Research           Done · 3m 0s │
 │  │                                   │
@@ -64,6 +69,8 @@ The bars turn from green to yellow at 60% and to red at 85%.
   | Row | What it shows |
   | --- | --- |
   | **Model** | the model Claude Code is using right now (it follows `/model` switches), with its price per million tokens |
+  | **Fast mode** | appears when fast mode is on: `on · 2× rates`, with the rates under the model doubled ([below](#fast-mode)) |
+  | **Effort** | the effort level of Claude's latest request (`low`, `medium`, `high`, `xhigh`, `max`), or `model default` when none was set ([below](#effort)) |
   | **Phases** | Research → Plan → Build → Test → Ship, with time in each ([below](#the-phases)) |
   | **Time spent** | how long the session has been open, across every time you resumed it |
   | **Claude working** | only the time Claude was busy on your requests, not time it sat waiting for you |
@@ -74,7 +81,7 @@ The bars turn from green to yellow at 60% and to red at 85%.
   | **Session (5h) / Weekly (7d)** | your Pro/Max plan's usage limits, with when each resets |
   | **This project** | time, Claude-working time, cost and tokens of **every session in this project folder** added up. Appears once the project has more than one session. |
 
-- **A status line entry**, always visible: `Opus 5.5 · ⏱ 15m 0s (15m 0s working) · ~$23.40 · 36.5M tok · ctx 41% · 5h 67% · 7d 24% · project ~$60.00`
+- **A status line entry**, always visible: `Opus 5.5 (medium) · ⚡ fast 2× · ⏱ 15m 0s (15m 0s working) · ~$23.40 · 36.5M tok · ctx 41% · 5h 67% · 7d 24% · project ~$60.00`
 - **`/progress`** opens the pane and prints a text summary you can copy into a quote or a report.
 - **`/progress sessions`** lists every session of this project: when it started, its ID (to resume it), open time, working time, cost and tokens, with a total.
 - **`/progress reset`** zeroes this session's numbers so it counts from now. Other sessions keep theirs.
@@ -92,6 +99,20 @@ The phases build up over the whole session (or since your last `/progress reset`
 | **Ship** | Commits, pushes and releases: `git commit/push`, `gh pr create`, `npm publish`, `docker push`, `butler push`, deploy commands, publishing tools |
 
 Time is assigned to the phase that's under way until the next phase starts. Tool calls that don't fit any phase leave the current phase running. Time Claude spends thinking before its first tool call counts toward **Claude working**, but toward no phase.
+
+## Effort
+
+The **Effort** row shows the effort level of Claude's latest request: `low`, `medium`, `high`, `xhigh` or `max`. It follows `/effort` changes and per-turn settings. Subagents can run at their own effort, which doesn't replace this one. It reads `model default` when the request didn't set an effort.
+
+Effort **doesn't change the price of a token**. It changes how many tokens Claude spends on thinking, text and tool calls. Those tokens are counted like any others, so the cost already includes the effect of effort and no extra modifier is applied. The same job at `max` costs more than at `low` only because it uses more tokens.
+
+What does change the price per token is **fast mode** ([below](#fast-mode)).
+
+## Fast mode
+
+Fast mode (`/fast`) gives faster output at premium prices: **2× every rate** of the model (Opus 5.5: $8 in and $40 out per million, against $4 and $20). When it's on, the pane shows **Fast mode · on · 2× rates**, the rates under the model double, the status line shows `⚡ fast 2×`, and `/progress` says so.
+
+Each request is checked on its own. The plugin uses the request's reported speed when Claude Code passes it, and otherwise the `/fast` setting, for the main conversation only. Subagents run at standard speed. Tokens from fast requests are kept apart and priced at fast rates, so **By model** shows a separate row such as `Opus 5.5 fast`. The total cost comes from Claude Code's ledger as always, and fast mode is already in it.
 
 ## Model pricing
 
@@ -126,7 +147,7 @@ Yes. Claude Code records each finished session's cost per model. Multiplying tha
 | C | Haiku 5.5 | $0.0158721 | $0.0158721 |
 | D | Haiku 4.5 | $0.062762 | $0.042762 + 2 web searches ($0.01 each) |
 
-`/progress` ends with a **Price check** that does the same thing live: it compares the tokens it counted, priced with the table above, against Claude Code's ledger. Any difference is an extra the ledger counts that tokens don't show, such as web searches ($10 per 1,000), fast mode or long-prompt Haiku 5.5 pricing.
+`/progress` ends with a **Price check** that does the same thing live: it compares the tokens it counted, priced with the table above, against Claude Code's ledger. Any difference is an extra the ledger counts that tokens don't show, such as web searches ($10 per 1,000), long-prompt Haiku 5.5 pricing, or fast-mode requests the plugin couldn't see.
 
 What the figure is **not**: it's the API list price of what the session used, not a bill. On Pro/Max you pay your subscription. It also leaves out Claude Code's own small background calls, which Claude Code doesn't count either.
 
@@ -153,6 +174,7 @@ Everything on the card moves while Claude works, not only when it finishes:
 | Context, Session (5h), Weekly (7d) | Re-read after every request and every 2 seconds |
 | Time spent, Claude working, phase times | Every second |
 | Model | Every 5 seconds, and at the end of each turn |
+| Effort | With each request of the main loop |
 
 ## Limits
 

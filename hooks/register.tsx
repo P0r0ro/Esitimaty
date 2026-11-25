@@ -4,7 +4,7 @@ import type { EngineInterface, Register, SessionContextUsage, SessionRateLimit, 
 import type { ByModel, Gauges, Live, Phase, ProjectTotals, Run, SessionRecord, Totals } from '../types'
 
 import { phaseOf } from './classify'
-import { costOf, displayName, ratesFor } from './pricing'
+import { costOf, displayName, FAST_MULTIPLIER, fastId, ratesFor } from './pricing'
 
 const PANE = 'esitimaty'
 const ORDER: Phase[] = ['research', 'plan', 'build', 'test', 'ship']
@@ -20,6 +20,38 @@ const NO_PHASES: Record<Phase, number | null> = { research: null, plan: null, bu
 const NO_GAUGES: Gauges = { contextTokens: null, contextWindow: 0, contextPercent: null, limits: [] }
 const NO_LIVE: Live = { outputTokens: 0, usd: 0 }
 const NO_PROJECT: ProjectTotals = { sessions: 0, activeMs: 0, workMs: 0, costUsd: 0, tokens: 0 }
+const DEFAULT_EFFORT = 'model default'
+// Effort changes how many tokens Claude spends (thinking, text, tool calls), not
+// the price of a token: the extra tokens are already in the cost. Said once, here.
+const EFFORT_NOTE = 'Sets how many tokens Claude spends, not their price. They are already in the cost.'
+const effortOf = (e: string | number | undefined) =>
+  e === undefined ? DEFAULT_EFFORT : typeof e === 'number' ? `${e} tokens` : e
+
+// The /fast setting as last read, for requests whose usage doesn't say their speed.
+let fastSetting = false
+
+async function readFastSetting($: EngineInterface) {
+  let value = false
+  try {
+    // `fastMode` is the key /fast writes; the settings type doesn't list it.
+    value = ((await $.settings.read({ key: 'fastMode' as never })) as unknown) === true
+  } catch {
+    value = false
+  }
+  if (value !== fastSetting) {
+    fastSetting = value
+    await update($, fast, () => value)
+  }
+}
+
+// Did this request run in fast mode? The usage's own `speed` where the engine
+// passes it; else, on the main loop, the /fast setting (subagents run standard).
+function ranFast(usage: object, isMain: boolean): boolean {
+  const speed = (usage as { speed?: unknown }).speed
+  if (typeof speed === 'string') return speed === 'fast'
+  return isMain && fastSetting
+}
+
 const freshRun = (at: number, ledger: number): Run => ({
   activeMs: 0,
   lastTickAt: at,
@@ -42,6 +74,12 @@ const gauges = atom({ plugin: 'esitimaty', key: 'gauges' } as const, NO_GAUGES, 
 const live = atom({ plugin: 'esitimaty', key: 'live' } as const, NO_LIVE, { shape: 'live-1' })
 const project = atom({ plugin: 'esitimaty', key: 'project' } as const, NO_PROJECT, { shape: 'project-1' })
 const model = atom({ plugin: 'esitimaty', key: 'model' } as const, '')
+// The effort the main loop's latest request asked for: '' before the first
+// request, DEFAULT_EFFORT when the request named none.
+const effort = atom({ plugin: 'esitimaty', key: 'effort' } as const, '')
+// Fast mode: on when the main loop's latest request ran fast (or, before any, when
+// the /fast setting is on). Fast requests cost FAST_MULTIPLIER times every rate.
+const fast = atom({ plugin: 'esitimaty', key: 'fast' } as const, false)
 const now = atom({ plugin: 'esitimaty', key: 'now' } as const, 0)
 
 const RECORD = 'session:'
@@ -55,7 +93,7 @@ const current = { id: '', root: '' }
 // Responses streaming right now, by step: the model answering and how many
 // characters of text, thinking and tool input it has sent so far. Read once a
 // second by the clock, so a streaming chunk costs no engine call.
-const streaming = new Map<string, { model: string; chars: number }>()
+const streaming = new Map<string, { model: string; chars: number; isFast: boolean }>()
 const CHARS_PER_TOKEN = 4
 
 function liveEstimate(): Live {
@@ -64,7 +102,7 @@ function liveEstimate(): Live {
   for (const s of streaming.values()) {
     const tokens = Math.round(s.chars / CHARS_PER_TOKEN)
     outputTokens += tokens
-    usd += (tokens * (ratesFor(s.model)?.output ?? 0)) / 1_000_000
+    usd += (tokens * (ratesFor(s.model)?.output ?? 0) * (s.isFast ? FAST_MULTIPLIER : 1)) / 1_000_000
   }
   return { outputTokens, usd }
 }
@@ -255,6 +293,10 @@ type View = {
   check: { listUsd: number; ledgerUsd: number }
   models: { id: string; name: string; tokens: number; usd: number; isPriced: boolean }[]
   model: string
+  /** The effort of the main loop's latest request; '' before the first. */
+  effort: string
+  /** Fast mode is on: requests are priced at FAST_MULTIPLIER times every rate. */
+  fast: boolean
   phaseMs: Record<Phase, number | null>
   current: Phase | null
   isWorking: boolean
@@ -288,6 +330,8 @@ async function view($: EngineInterface, at?: number): Promise<View> {
     check: { listUsd: listTotal, ledgerUsd: r.costUsd - r.tokensFromUsd },
     models,
     model: await read($, model),
+    effort: await read($, effort),
+    fast: await read($, fast),
     phaseMs: phasesAt(r, nowMs),
     current: r.current,
     isWorking: r.isWorking,
@@ -307,7 +351,8 @@ function resetsIn(resetsAt: string | undefined, nowMs: number): string {
 async function refreshStatus($: EngineInterface) {
   const v = await view($)
   const parts = [
-    v.model ? displayName(v.model) : '',
+    v.model ? `${displayName(v.model)}${v.effort && v.effort !== DEFAULT_EFFORT ? ` (${v.effort})` : ''}` : '',
+    v.fast ? `⚡ fast ${FAST_MULTIPLIER}×` : '',
     `⏱ ${fmtDuration(v.activeMs)} (${fmtDuration(v.workingMs)} working)`,
     `~${fmtUsd(v.usd)}`,
     `${fmtTokens(sumTokens(v.tokens))} tok`,
@@ -321,13 +366,15 @@ async function refreshStatus($: EngineInterface) {
 async function summary($: EngineInterface): Promise<string> {
   const v = await view($, await $.clock.now())
   const t = v.tokens
-  const r = v.model ? ratesFor(v.model) : undefined
+  const r = v.model ? ratesFor(v.fast ? fastId(v.model) : v.model) : undefined
   const p = v.project
   const out = [
     `Session         ${current.id}`,
     `Model           ${v.model ? displayName(v.model) : 'unknown'}${
       r ? `  ($${r.input} in / $${r.output} out / ${fmtRate(r.cacheRead)} cache read per 1M)` : ''
     }`,
+    `Effort          ${v.effort || 'no request yet'}  (changes how many tokens Claude uses, not their price; already in the cost)`,
+    `Fast mode       ${v.fast ? `on  (${FAST_MULTIPLIER}× every rate; fast requests are priced at fast rates)` : 'off'}`,
     `Time spent      ${fmtDuration(v.activeMs)}`,
     `Claude working  ${fmtDuration(v.workingMs)}`,
     `AI cost         about ${fmtUsd(v.usd)} (estimate at API prices, not your bill)`,
@@ -368,7 +415,7 @@ async function summary($: EngineInterface): Promise<string> {
     out.push(
       Math.abs(diff) < 0.01
         ? '  They match.'
-        : `  Difference ${diff > 0 ? '+' : '-'}${fmtUsd(Math.abs(diff))}: web searches, fast mode, long-prompt Haiku pricing or other extras the ledger counts.`,
+        : `  Difference ${diff > 0 ? '+' : '-'}${fmtUsd(Math.abs(diff))}: web searches, long-prompt Haiku pricing, fast mode the plugin couldn't see, or other extras the ledger counts.`,
     )
   }
   return out.join('\n')
@@ -416,6 +463,7 @@ export const register: Register = on => {
     await update($, now, () => at)
     const m = await $.session.model()
     await update($, model, () => m)
+    await readFastSetting($)
 
     await $.command.register({
       name: 'progress',
@@ -454,6 +502,7 @@ export const register: Register = on => {
           if (ticks % 5 === 0) {
             const m2 = await $.session.model()
             await update($, model, () => m2)
+            await readFastSetting($)
           }
           if (ticks % 10 === 0) await save($)
           if (ticks % 30 === 0) await refreshProject($)
@@ -519,8 +568,12 @@ export const register: Register = on => {
   // response ends; while it streams, the characters received feed a live estimate.
   on('turn.step', async function* ($, e, next) {
     const key = `${e.agentId ?? 'main'}:${e.turnId}:${e.index}`
+    if (e.agentId === undefined) {
+      const level = effortOf(e.effort)
+      await update($, effort, () => level)
+    }
     const stream = next(e)
-    streaming.set(key, { model: e.model, chars: 0 })
+    streaming.set(key, { model: e.model, chars: 0, isFast: e.agentId === undefined && fastSetting })
     try {
       for await (const chunk of stream) {
         const s = streaming.get(key)
@@ -536,6 +589,11 @@ export const register: Register = on => {
     const result = await stream.result
     const u = result.usage
     if (u) {
+      const isMain = e.agentId === undefined
+      const isFast = ranFast(u, isMain)
+      if (isMain) await update($, fast, () => isFast)
+      // Fast tokens are kept apart, under the model id with FAST_SUFFIX, at fast rates.
+      const id = u.model ? (isFast ? fastId(u.model) : u.model) : ''
       const add = (t: Totals): Totals => ({
         input: t.input + u.input_tokens,
         output: t.output + u.output_tokens,
@@ -544,7 +602,7 @@ export const register: Register = on => {
         turns: t.turns,
       })
       await update($, totals, add)
-      if (u.model) await update($, byModel, per => ({ ...per, [u.model]: add(per[u.model] ?? ZERO) }))
+      if (id) await update($, byModel, per => ({ ...per, [id]: add(per[id] ?? ZERO) }))
       await update($, live, () => liveEstimate())
       await refreshUsage($)
     }
@@ -583,7 +641,7 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const v = await view($)
     const spin = ['◐', '◓', '◑', '◒'][Math.floor(v.nowMs / 1000) % 4]
-    const rates = v.model ? ratesFor(v.model) : undefined
+    const rates = v.model ? ratesFor(v.fast ? fastId(v.model) : v.model) : undefined
 
     const Step = (p: Phase, isLast: boolean) => {
       const ms = v.phaseMs[p]
@@ -674,6 +732,23 @@ export const register: Register = on => {
           </Text>
         ) : (
           v.model !== '' && <Text color="subtle">no list price for this model</Text>
+        )}
+        {v.fast && (
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text color="inactive">Fast mode</Text>
+            <Text bold color="warning">
+              on · {FAST_MULTIPLIER}× rates
+            </Text>
+          </Box>
+        )}
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text color="inactive">Effort</Text>
+          <Text bold>{v.effort || '—'}</Text>
+        </Box>
+        {v.effort !== '' && (
+          <Text color="subtle" wrap="wrap">
+            {EFFORT_NOTE}
+          </Text>
         )}
         <Text> </Text>
         {ORDER.map((ph, i) => Step(ph, i === ORDER.length - 1))}

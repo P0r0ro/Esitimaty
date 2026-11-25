@@ -92,8 +92,17 @@ type Turns = {
   }
 }
 
-const stepInput = (turnId: string, model: string, agentId?: string): TurnStepInput =>
-  ({ turnId, index: 0, model, messageCount: 1, ...(agentId ? { agentId } : {}) }) as TurnStepInput
+// The effort each simulated request asks for: the main loop's, and a subagent's.
+const efforts: { main?: TurnStepInput['effort']; agent?: TurnStepInput['effort'] } = { main: 'medium', agent: 'low' }
+
+const stepInput = (turnId: string, model: string, agentId?: string): TurnStepInput => {
+  const level = agentId ? efforts.agent : efforts.main
+  return {
+    turnId, index: 0, model, messageCount: 1,
+    ...(agentId ? { agentId } : {}),
+    ...(level !== undefined ? { effort: level } : {}),
+  } as TurnStepInput
+}
 
 // One model request (its usage counted as its response ends), then the turn's end.
 async function finish($: Turns, fields: TurnCompleteInput) {
@@ -103,6 +112,9 @@ async function finish($: Turns, fields: TurnCompleteInput) {
   await $.turn.complete(fields)
 }
 
+
+// The /fast setting the simulated settings hold.
+const settings = { fastMode: false }
 
 // Which session Claude Code is on, and the project folder it runs in.
 const where = { id: 'session-1', root: '/work/app' }
@@ -117,6 +129,8 @@ function engine(
   mock.store(on, saved)
   where.id = 'session-1'
   where.root = '/work/app'
+  settings.fastMode = false
+  on('settings.read', () => ({ value: { fastMode: settings.fastMode } }) as never)
   on('session.model', () => ({ value: current }))
   on('session.id', () => ({ value: where.id }))
   on('session.root', () => ({ value: where.root }))
@@ -395,6 +409,9 @@ test('the monitor shows the model, a split by model, the context and plan limits
   expect((await ui.find({ type: 'Text', text: /^67%$/ }))?.text).toBe('67%')
   expect((await ui.find({ type: 'Text', text: /^resets 2h 10m$/ }))?.text).toBe('resets 2h 10m')
   expect((await ui.find({ type: 'Text', text: /^resets 4d 3h$/ }))?.text).toBe('resets 4d 3h')
+  // The main loop's effort shows; the Haiku subagent's `low` does not replace it.
+  expect((await ui.find({ type: 'Text', text: /^medium$/ }))?.text).toBe('medium')
+  expect((await ui.find({ type: 'Text', text: /not their price/ })) !== undefined).toBe(true)
   await ui.unmount()
 
   // Each model's cost is its tokens at its own list price (1-hour cache writes).
@@ -404,6 +421,32 @@ test('the monitor shows the model, a split by model, the context and plan limits
   // Opus 5.5: 600K in × $4 + 150K out × $20 + 30M cache read × $0.20 + 1.2M cache write × $8 = $21.00
   // Haiku 5.5: 200K × $0.10 + 20K × $0.50 + 4M × $0.01 + 300K × $0.20 = $0.13
   expect(dollars).toEqual([21, 0.13])
+  expect(/^Effort +medium /m.test(text)).toBe(true)
+})
+
+test('effort follows the latest request and never changes the price of a token', async ($, on) => {
+  const ledger = { usd: 0 }
+  engine(on, ledger)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const read = async () => {
+    const t = (await $.command.run({ command: 'progress', args: '', origin: { kind: 'composer' }, presentation: 'text' } as never)).text ?? ''
+    return { effort: /^Effort +(.+?)  /m.exec(t)?.[1], usd: Number(/^  Opus 5\.5 +\S+ +\$([\d.]+)$/m.exec(t)?.[1] ?? NaN) }
+  }
+  expect((await read()).effort).toBe('no request yet')
+
+  const prices: Record<string, number> = {}
+  for (const level of ['low', 'high', 'max', undefined] as const) {
+    efforts.main = level
+    await $.prompt.submit({ text: `same job at ${level ?? 'default'}`, wait: false, origin: { kind: 'composer' } })
+    const before = (await read()).usd || 0
+    await finish($, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: `e-${level}`, usage: usage(100_000, 100_000, 0, 0) })
+    const r = await read()
+    expect(r.effort).toBe(level ?? 'model default')
+    prices[level ?? 'default'] = +(r.usd - before).toFixed(4)
+  }
+  efforts.main = 'medium'
+  // Same tokens, same cost at every effort: 100K in × $4 + 100K out × $20 = $2.40.
+  expect(Object.values(prices)).toEqual([2.4, 2.4, 2.4, 2.4])
 })
 
 test('an API-key session with no plan limits says so', async ($, on) => {
@@ -586,4 +629,61 @@ test('/clear saves the old session and starts the new one from zero', async ($, 
   // session-1 now counts toward the project.
   expect((await ui.find({ type: 'Text', text: /This project · 2 sessions/ })) !== undefined).toBe(true)
   await ui.unmount()
+})
+
+// ------------------------------------------------ fast mode
+
+const progressText = async ($: { command: { run: (a: never) => Promise<{ text?: string }> } }) =>
+  (await $.command.run({ command: 'progress', args: '', origin: { kind: 'composer' }, presentation: 'text' } as never)).text ?? ''
+
+test('a request that ran in fast mode is priced at twice every rate', async ($, on) => {
+  const ledger = { usd: 0 }
+  engine(on, ledger)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'standard first', wait: false, origin: { kind: 'composer' } })
+  await finish($, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'f1',
+    usage: { ...usage(100_000, 100_000, 0, 0), speed: 'standard' } as never })
+  expect(/^Fast mode +off$/m.test(await progressText($ as never))).toBe(true)
+
+  await $.prompt.submit({ text: 'now fast', wait: false, origin: { kind: 'composer' } })
+  await finish($, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'f2',
+    usage: { ...usage(100_000, 100_000, 0, 0), speed: 'fast' } as never })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  console.log(card('── fast mode on Opus 5.5', await ui.drawn()))
+  expect((await ui.find({ type: 'Text', text: /on · 2× rates/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /\$8 in · \$40 out · \$0\.40 cache/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^Opus 5\.5 fast$/ }))?.text).toBe('Opus 5.5 fast')
+  await ui.unmount()
+
+  const text = await progressText($ as never)
+  console.log('\n── /progress with fast mode\n' + text)
+  expect(/^Fast mode +on /m.test(text)).toBe(true)
+  // Standard: 100K × $4 + 100K × $20 = $2.40. Fast: twice that, $4.80.
+  const dollars = Object.fromEntries([...text.matchAll(/^  (Opus 5\.5(?: fast)?) +\S+ +\$([\d.]+)$/gm)].map(m => [m[1], Number(m[2])]))
+  expect(dollars).toEqual({ 'Opus 5.5 fast': 4.8, 'Opus 5.5': 2.4 })
+})
+
+test('with no speed in the usage, the /fast setting decides for the main loop, not subagents', async ($, on) => {
+  const ledger = { usd: 0 }
+  const clock = engine(on, ledger)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  settings.fastMode = true
+  await clock.advance(5_000) // the setting is re-read every 5 seconds
+  await $.prompt.submit({ text: 'fast via /fast', wait: false, origin: { kind: 'composer' } })
+  await finish($, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'g0', agentId: 'a1',
+    usage: { ...usage(100_000, 100_000, 0, 0), model: 'claude-haiku-5-5' } })
+  await finish($, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'g1', usage: usage(100_000, 100_000, 0, 0) })
+  const text = await progressText($ as never)
+  expect(/^  Opus 5\.5 fast +\S+ +\$4\.80$/m.test(text)).toBe(true)
+  expect(/^  Haiku 5\.5 +\S+ +\$0\.06$/m.test(text)).toBe(true)
+  expect(/^Fast mode +on /m.test(text)).toBe(true)
+})
+
+describe('fast pricing', () => {
+  test('a fast id costs twice the standard one', () => {
+    const t = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000, turns: 0 }
+    expect(costOf('claude-opus-5-5@fast', t)).toBe(2 * (costOf('claude-opus-5-5', t) ?? 0))
+    expect(displayName('claude-opus-5-5@fast')).toBe('Opus 5.5 fast')
+  })
 })

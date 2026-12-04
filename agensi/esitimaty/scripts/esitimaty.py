@@ -5,7 +5,8 @@ Reads Claude Code's own session logs (~/.claude/projects/<project>/<session>.jso
 and prints the model(s) used, the phases the work went through, time spent,
 Claude-working time, tokens, and the cost at API list prices.
 
-Read-only: it only reads local log files. No network access, no writes.
+Read-only: it reads local log files, plus only the plan type and rate-limit tier
+from ~/.claude.json (never credentials). No network access, no writes.
 Standard library only (Python 3.8+).
 """
 from __future__ import annotations

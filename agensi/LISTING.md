@@ -39,7 +39,8 @@ nothing to report on.
 
 **Security notes for review:**
 - `scripts/esitimaty.py` only opens files under `~/.claude/projects/` (or
-  `$CLAUDE_CONFIG_DIR/projects/`).
+  `$CLAUDE_CONFIG_DIR/projects/`), plus `~/.claude.json`, from which it reads only the
+  plan type and rate-limit tier. It never reads credentials.
 - The command names in it (`curl`, `git push`, `deploy`…) are regex patterns used to
   sort the shell commands found in logs into phases. Nothing is ever executed.
 

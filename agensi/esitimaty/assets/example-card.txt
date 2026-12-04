@@ -2,6 +2,9 @@
 │ Progress                               │
 │ Model                         Opus 5.5 │
 │ $4 in · $20 out · $0.2 cache / 1M      │
+│ Plan                               Pro │
+│ 5-hour and weekly limits (1x baseline) │
+│ Limits                 5-hour · weekly │
 │ Effort                          medium │
 │ Sets how many tokens Claude spends,    │
 │ not their price. Already in the cost.  │

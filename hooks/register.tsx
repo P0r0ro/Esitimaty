@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextUsage, SessionRateLimit, Timer } from 'claude-code'
 
-import type { ByModel, Gauges, Live, Phase, ProjectTotals, Run, SessionRecord, Totals } from '../types'
+import type { ByModel, Gauges, Live, Phase, PlanState, ProjectTotals, Run, SessionRecord, Totals } from '../types'
 
 import { phaseOf } from './classify'
+import type { Account, LimitRow, PlanId } from './plans'
+import { isPlanLogin, limitRows, PLAN_CHOICES, planOfAccount, planOfLabel, PLANS } from './plans'
 import { costOf, displayName, FAST_MULTIPLIER, fastId, ratesFor } from './pricing'
 
 const PANE = 'esitimaty'
@@ -52,6 +54,69 @@ function ranFast(usage: object, isMain: boolean): boolean {
   return isMain && fastSetting
 }
 
+// ---------------------------------------------------------------- the plan
+
+// The plan the person set with `/progress plan <name>`, kept across sessions.
+const PLAN_KEY = 'plan-override'
+const NO_PLAN: PlanState = { id: 'unknown', source: 'none' }
+// The plan label the welcome banner drew (`Claude Max`, `Claude API`): a fallback,
+// since the banner calls Ultra "Claude Max".
+let bannerPlan = ''
+let bannerSeen = ''
+
+const isPlanId = (v: unknown): v is PlanId => typeof v === 'string' && (PLAN_CHOICES as readonly string[]).includes(v)
+
+// The account record in Claude Code's global config: only the plan's fields are kept.
+async function readAccount($: EngineInterface): Promise<Account | undefined> {
+  try {
+    const dir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? (await $.env.get('HOME'))
+    if (!dir) return undefined
+    const config = JSON.parse(await $.fs.read(`${dir}/.claude.json`)) as { oauthAccount?: Account }
+    const a = config.oauthAccount
+    if (!a) return undefined
+    return {
+      organizationType: a.organizationType ?? null,
+      organizationRateLimitTier: a.organizationRateLimitTier ?? null,
+      userRateLimitTier: a.userRateLimitTier ?? null,
+      seatTier: a.seatTier ?? null,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+// Which plan the session bills to: the person's own pick first, then how it signs
+// in (an API key has no plan), then the account record, then the banner.
+async function detectPlan($: EngineInterface): Promise<PlanState> {
+  const picked = await $.store.get(PLAN_KEY)
+  if (isPlanId(picked)) return { id: picked, source: 'set' }
+  let kind = 'none'
+  try {
+    kind = (await $.session.identity()).kind ?? 'none'
+  } catch {
+    kind = 'none'
+  }
+  if (kind !== 'none' && !isPlanLogin(kind)) return { id: 'api', source: 'login' }
+  const fromAccount = planOfAccount(await readAccount($))
+  if (fromAccount !== 'unknown') return { id: fromAccount, source: 'account' }
+  const fromBanner = planOfLabel(bannerPlan)
+  if (fromBanner !== 'unknown') return { id: fromBanner, source: 'banner' }
+  return NO_PLAN
+}
+
+async function refreshPlan($: EngineInterface) {
+  const next = await detectPlan($)
+  await update($, plan, prev => (prev.id === next.id && prev.source === next.source ? prev : next))
+}
+
+const PLAN_SOURCE: Record<PlanState['source'], string> = {
+  set: 'set with /progress plan',
+  account: 'from your Claude account',
+  banner: 'from the welcome banner',
+  login: 'signed in without a plan',
+  none: 'not detected',
+}
+
 const freshRun = (at: number, ledger: number): Run => ({
   activeMs: 0,
   lastTickAt: at,
@@ -74,6 +139,7 @@ const gauges = atom({ plugin: 'esitimaty', key: 'gauges' } as const, NO_GAUGES, 
 const live = atom({ plugin: 'esitimaty', key: 'live' } as const, NO_LIVE, { shape: 'live-1' })
 const project = atom({ plugin: 'esitimaty', key: 'project' } as const, NO_PROJECT, { shape: 'project-1' })
 const model = atom({ plugin: 'esitimaty', key: 'model' } as const, '')
+const plan = atom({ plugin: 'esitimaty', key: 'plan' } as const, NO_PLAN, { shape: 'plan-1' })
 // The effort the main loop's latest request asked for: '' before the first
 // request, DEFAULT_EFFORT when the request named none.
 const effort = atom({ plugin: 'esitimaty', key: 'effort' } as const, '')
@@ -277,6 +343,7 @@ const LIMIT_LABEL: Record<string, string> = {
   seven_day: 'Weekly (7d)',
   seven_day_opus: 'Weekly Opus',
   seven_day_sonnet: 'Weekly Sonnet',
+  seven_day_fable: 'Weekly Fable',
   spend_limit: 'Spend limit',
 }
 const limitLabel = (kind: string) => LIMIT_LABEL[kind] ?? kind.replace(/_/g, ' ')
@@ -297,6 +364,10 @@ type View = {
   effort: string
   /** Fast mode is on: requests are priced at FAST_MULTIPLIER times every rate. */
   fast: boolean
+  /** The plan the session bills to, and how it was found. */
+  plan: PlanState
+  /** The limit rows to show, for that plan. */
+  limits: LimitRow[]
   phaseMs: Record<Phase, number | null>
   current: Phase | null
   isWorking: boolean
@@ -311,6 +382,8 @@ async function view($: EngineInterface, at?: number): Promise<View> {
   const per = await read($, byModel)
   const lv = await read($, live)
   const nowMs = at ?? (await read($, now))
+  const pl = await read($, plan)
+  const g = await read($, gauges)
 
   // Each model's tokens at its own list price; Claude Code's prices, to the cent.
   const models = Object.entries(per)
@@ -332,10 +405,12 @@ async function view($: EngineInterface, at?: number): Promise<View> {
     model: await read($, model),
     effort: await read($, effort),
     fast: await read($, fast),
+    plan: pl,
+    limits: limitRows(PLANS[pl.id], g.limits),
     phaseMs: phasesAt(r, nowMs),
     current: r.current,
     isWorking: r.isWorking,
-    gauges: await read($, gauges),
+    gauges: g,
     project: await read($, project),
     nowMs,
   }
@@ -357,7 +432,14 @@ async function refreshStatus($: EngineInterface) {
     `~${fmtUsd(v.usd)}`,
     `${fmtTokens(sumTokens(v.tokens))} tok`,
     v.gauges.contextPercent !== null ? `ctx ${Math.round(v.gauges.contextPercent)}%` : '',
-    ...v.gauges.limits.map(l => `${limitShort[l.kind] ?? limitLabel(l.kind)} ${Math.round(l.percentUsed)}%`),
+    v.plan.id !== 'unknown' ? PLANS[v.plan.id].name : '',
+    ...v.limits.map(l =>
+      l.state === 'reading'
+        ? `${limitShort[l.kind] ?? limitLabel(l.kind)} ${Math.round(l.percentUsed)}%`
+        : l.state === 'none'
+          ? `no ${limitShort[l.kind] ?? limitLabel(l.kind)} limit`
+          : '',
+    ),
     v.project.sessions > 0 ? `project ~${fmtUsd(v.project.costUsd + v.usd)}` : '',
   ]
   $.ui.status(parts.filter(Boolean).join(' · '))
@@ -391,17 +473,26 @@ async function summary($: EngineInterface): Promise<string> {
     out.push(`  ${LABEL[ph].padEnd(9)} ${v.phaseMs[ph] === null ? '—' : fmtDuration(v.phaseMs[ph] ?? 0)}`)
   }
   const g = v.gauges
+  const pd = PLANS[v.plan.id]
+  out.push(`Plan            ${pd.name}  (${pd.summary}; ${PLAN_SOURCE[v.plan.source]})`)
   out.push('Limits')
   out.push(
     g.contextPercent === null
       ? '  Context       no reading yet'
       : `  Context       ${Math.round(g.contextPercent)}% (${fmtTokens(g.contextTokens ?? 0)} / ${fmtTokens(g.contextWindow)})`,
   )
-  for (const l of g.limits) {
-    const when = resetsIn(l.resetsAt, v.nowMs)
-    out.push(`  ${limitLabel(l.kind).padEnd(13)} ${Math.round(l.percentUsed)}%${when ? `, ${when}` : ''}`)
+  for (const l of v.limits) {
+    const label = limitLabel(l.kind).padEnd(13)
+    if (l.state === 'none') out.push(`  ${label} none on ${pd.name}`)
+    else if (l.state === 'waiting') out.push(`  ${label} no reading yet`)
+    else {
+      const when = resetsIn(l.resetsAt, v.nowMs)
+      out.push(`  ${label} ${Math.round(l.percentUsed)}%${when ? `, ${when}` : ''}${l.isTemporary ? ` (temporary: ${pd.name} has none once verified)` : ''}`)
+    }
   }
-  if (g.limits.length === 0) out.push('  Plan limits   none reported (API key, or no reply yet)')
+  if (pd.fableWeekly) out.push(`  Weekly Fable  a separate weekly limit on ${pd.name}, shown once Claude Code reports it`)
+  if (v.plan.id === 'api') out.push('  Plan limits   none: billed per token')
+  else if (v.limits.length === 0) out.push('  Plan limits   none reported yet')
   out.push(`This project (${current.root}), ${p.sessions + 1} session${p.sessions === 0 ? '' : 's'}`)
   out.push(`  Time spent      ${fmtDuration(p.activeMs + v.activeMs)}`)
   out.push(`  Claude working  ${fmtDuration(p.workMs + v.workingMs)}`)
@@ -464,11 +555,12 @@ export const register: Register = on => {
     const m = await $.session.model()
     await update($, model, () => m)
     await readFastSetting($)
+    await refreshPlan($)
 
     await $.command.register({
       name: 'progress',
       description:
-        'Show the project monitor; "/progress sessions" lists this project\'s sessions, "/progress reset" zeroes this session',
+        'Show the project monitor; "/progress sessions" lists this project\'s sessions, "/progress plan [name|auto]" shows or sets the plan, "/progress reset" zeroes this session',
     })
 
     tick?.cancel()
@@ -506,6 +598,10 @@ export const register: Register = on => {
           }
           if (ticks % 10 === 0) await save($)
           if (ticks % 30 === 0) await refreshProject($)
+          if (ticks % 30 === 0 || bannerPlan !== bannerSeen) {
+            bannerSeen = bannerPlan
+            await refreshPlan($)
+          }
           await refreshStatus($)
         } finally {
           isTicking = false
@@ -535,6 +631,23 @@ export const register: Register = on => {
       return { text: 'This session\'s numbers are zeroed and count from now. Other sessions are untouched.' }
     }
     if (arg === 'sessions') return { text: await sessionsList($) }
+    if (arg === 'plan' || arg.startsWith('plan ')) {
+      const want = arg.slice(4).trim().toLowerCase()
+      if (want === 'auto') await $.store.delete(PLAN_KEY)
+      else if (isPlanId(want)) await $.store.set(PLAN_KEY, want)
+      else if (want !== '') return { text: `Unknown plan "${want}". Use one of: ${PLAN_CHOICES.join(', ')}, or auto.` }
+      await refreshPlan($)
+      await refreshStatus($)
+      const now2 = await read($, plan)
+      const pd = PLANS[now2.id]
+      return {
+        text: [
+          `Plan: ${pd.name} (${PLAN_SOURCE[now2.source]})`,
+          `  ${pd.summary}`,
+          `Set it: /progress plan <${PLAN_CHOICES.join('|')}>   Detect it again: /progress plan auto`,
+        ].join('\n'),
+      }
+    }
     await $.ui.open({ id: PANE, title: 'Progress' })
     return { text: await summary($) }
   })
@@ -628,6 +741,15 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // The welcome banner names the plan (`Claude Pro`, `Claude Max`, `Claude API`):
+  // a fallback for detecting it. Drawing is pure, so the label is only noted here
+  // and the clock takes it up. The banner is drawn as it was.
+  on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
+    const label = (e.props as { plan?: unknown }).plan
+    if (typeof label === 'string') bannerPlan = label
+    return next(e)
+  })
+
   on('session.measure', async ($, e, next) => {
     const ledger = e.cost?.usd
     if (ledger !== undefined) await update($, run, r => addLedger(r, ledger))
@@ -713,6 +835,7 @@ export const register: Register = on => {
 
     const g = v.gauges
     const p = v.project
+    const pd = PLANS[v.plan.id]
 
     return (
       <Box flexDirection="column" borderStyle="round" borderColor="inactive" paddingX={2} paddingY={1}>
@@ -741,6 +864,13 @@ export const register: Register = on => {
             </Text>
           </Box>
         )}
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text color="inactive">Plan</Text>
+          <Text bold>{pd.name}</Text>
+        </Box>
+        <Text color="subtle" wrap="wrap">
+          {pd.summary}
+        </Text>
         <Box flexDirection="row" justifyContent="space-between">
           <Text color="inactive">Effort</Text>
           <Text bold>{v.effort || '—'}</Text>
@@ -790,8 +920,26 @@ export const register: Register = on => {
           g.contextPercent,
           g.contextTokens === null ? 'no reading yet' : `${fmtTokens(g.contextTokens)} / ${fmtTokens(g.contextWindow)}`,
         )}
-        {g.limits.map(l => Gauge(limitLabel(l.kind), l.percentUsed, resetsIn(l.resetsAt, v.nowMs)))}
-        {g.limits.length === 0 && <Text color="subtle">Plan limits show here on Pro/Max after the first reply.</Text>}
+        {v.limits.map(l =>
+          l.state === 'reading' ? (
+            Gauge(
+              limitLabel(l.kind),
+              l.percentUsed,
+              l.isTemporary ? `temporary · ${resetsIn(l.resetsAt, v.nowMs)}` : resetsIn(l.resetsAt, v.nowMs),
+            )
+          ) : l.state === 'waiting' ? (
+            Gauge(limitLabel(l.kind), null, 'after the first reply')
+          ) : (
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text>{limitLabel(l.kind)}</Text>
+              <Text color="success">none on {pd.name}</Text>
+            </Box>
+          ),
+        )}
+        {v.plan.id === 'api' && <Text color="subtle">No plan limits: an API key is billed per token.</Text>}
+        {v.plan.id !== 'api' && v.limits.length === 0 && (
+          <Text color="subtle">Plan limits show here after the first reply.</Text>
+        )}
         {p.sessions > 0 && Section(`This project · ${p.sessions + 1} sessions`)}
         {p.sessions > 0 && Row('Time spent', fmtDuration(p.activeMs + v.activeMs))}
         {p.sessions > 0 && Row('Claude working', fmtDuration(p.workMs + v.workingMs))}

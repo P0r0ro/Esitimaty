@@ -1,6 +1,6 @@
 ---
 name: esitimaty
-description: Reports what a piece of Claude Code work took — time spent, time Claude was actually working, phases (research, plan, build, test, ship), the effort level, fast mode, tokens, and the cost at API list prices split by model — for the current session, any past session, or a whole project. Use when the user asks "how much did this cost", "how long did this take", "how many tokens did we use", "show my progress", "what did this project cost", or wants numbers for a quote, invoice or report.
+description: Reports what a piece of Claude Code work took — time spent, time Claude was actually working, phases (research, plan, build, test, ship), the Claude plan and the limits it has, the effort level, fast mode, tokens, and the cost at API list prices split by model — for the current session, any past session, or a whole project. Use when the user asks "how much did this cost", "how long did this take", "how many tokens did we use", "show my progress", "what did this project cost", or wants numbers for a quote, invoice or report.
 when_to_use: The user wants time, token or cost figures for Claude Code work — this session, a past session by ID, or every session in a project folder — or a copyable summary of them.
 argument-hint: "[session ID | project | sessions | since YYYY-MM-DD]"
 allowed-tools: Bash(python3:*), Read
@@ -25,6 +25,7 @@ API list prices. It is read-only, works offline and needs only Python 3.8+.
    | only recent work | add `--since YYYY-MM-DD` to `--project` / `--sessions` |
    | another folder than the current one | add `--cwd <path>` |
    | numbers for further processing | add `--json` |
+   | the plan, when the user names it or it isn't detected | add `--plan <free\|pro\|max\|ultra\|team\|enterprise\|api\|custom>` |
 
    Arguments to `/esitimaty` map the same way: `project` → `--project`, `sessions` →
    `--sessions`, `since <date>` → `--since <date>`, and anything that looks like a
@@ -58,6 +59,12 @@ API list prices. It is read-only, works offline and needs only Python 3.8+.
   transcript with the table in `scripts/esitimaty.py`. Prices, sources and the cache rules
   are in [references/pricing.md](references/pricing.md).
 - **Tokens**: input, output, cache reads and cache writes, subagents included.
+- **Plan**: Pro, Max, Ultra, Team, Enterprise or API, and which usage limits it has.
+  Ultra has a weekly limit but **no 5-hour limit** (verified accounts). Max and Ultra add a
+  separate weekly Fable limit. The script reads only the plan type and rate-limit tier from
+  Claude Code's config (`~/.claude.json`). Ultra and Max are both `claude_max` there, and
+  the `max_20x` tier means Ultra. If the plan shows wrong or is missing, rerun with
+  `--plan`. See [references/plans.md](references/plans.md).
 - **Effort**: the effort level of the main loop's latest request (`low` … `max`), or
   `model default` when none was set. Effort changes how many tokens Claude spends, not
   the price per token, so no modifier is applied: its tokens are already in the cost. If
@@ -89,9 +96,11 @@ Give the user the command to run. Don't run it yourself unless they ask.
 ## Boundaries
 
 - Do **not** present the cost as what the user owes. It is an estimate at API list prices.
-- Do not edit, move or delete anything under `~/.claude`. The script only reads.
-- Live plan limits (5-hour and weekly usage) and the context-window percentage aren't in
-  the logs, so this skill can't report them. Point the user to `/usage` and `/context`,
+- Do not edit, move or delete anything under `~/.claude` or `~/.claude.json`. The script
+  only reads, and from `~/.claude.json` only the plan fields. It never reads credentials.
+- How much of the plan's limits is **used** (5-hour and weekly percentages) and the
+  context-window percentage aren't in the logs, so this skill can't report them. It shows
+  which limits the plan has, not how full they are. Point the user to `/usage` and `/context`,
   or to the full plugin above, which shows them live.
 - If the script prints "No Claude Code sessions found", the folder has no logs yet, or
   Claude Code was started from a different folder. Ask which folder, then pass `--cwd`.

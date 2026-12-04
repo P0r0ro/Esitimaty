@@ -11,6 +11,7 @@
 A **project monitor for Claude Code** that estimates what a piece of work took: a project, a tool, a mod or a bug fix. It shows:
 - **which model** is working, and what it charges
 - **which effort level** it's running at, and whether **fast mode** is on
+- **which Claude plan** you're on (Pro, Max, Ultra, Team, Enterprise or API), with the limits that plan really has
 - **which phases** the work went through, and how long each took
 - **time spent**, and how much of it Claude was actually working
 - **what it would cost** at API prices, split by model
@@ -24,6 +25,9 @@ It runs right in your terminal.
 │ Progress                        idle │
 │ Model                       Opus 5.5 │
 │ $4 in · $20 out · $0.20 cache / 1M   │
+│ Plan                             Pro │
+│ 5-hour and weekly limits (1×         │
+│ baseline)                            │
 │ Effort                        medium │
 │ Sets how many tokens Claude spends,  │
 │ not their price. They are already in │
@@ -78,12 +82,14 @@ The bars turn from green to yellow at 60% and to red at 85%.
   | **Tokens** | every token used, subagents included: input, output, cache reads and cache writes |
   | **By model** | tokens and cost for each model that worked, e.g. Opus for the main work and Haiku for a quick search subagent. Appears once more than one model has worked. |
   | **Context** | how full the context window is, e.g. `412K / 1.0M` |
-  | **Session (5h) / Weekly (7d)** | your Pro/Max plan's usage limits, with when each resets |
+  | **Plan** | your Claude plan and what it allows, e.g. `Ultra · 10× Pro every week · no 5-hour limit` ([below](#plans)) |
+  | **Session (5h) / Weekly (7d)** | your plan's usage limits, with when each resets. Only the windows your plan has: on Ultra, Session (5h) reads `none on Ultra` |
   | **This project** | time, Claude-working time, cost and tokens of **every session in this project folder** added up. Appears once the project has more than one session. |
 
-- **A status line entry**, always visible: `Opus 5.5 (medium) · ⚡ fast 2× · ⏱ 15m 0s (15m 0s working) · ~$23.40 · 36.5M tok · ctx 41% · 5h 67% · 7d 24% · project ~$60.00`
+- **A status line entry**, always visible: `Opus 5.5 (medium) · ⚡ fast 2× · ⏱ 15m 0s (15m 0s working) · ~$23.40 · 36.5M tok · ctx 41% · Pro · 5h 67% · 7d 24% · project ~$60.00`. On Ultra it reads `Ultra · no 5h limit · 7d 24%`.
 - **`/progress`** opens the pane and prints a text summary you can copy into a quote or a report.
 - **`/progress sessions`** lists every session of this project: when it started, its ID (to resume it), open time, working time, cost and tokens, with a total.
+- **`/progress plan`** shows the detected plan. `/progress plan ultra` (or `free`, `pro`, `max`, `team`, `enterprise`, `api`, `custom`) sets it yourself, and it stays set for every session. `/progress plan auto` goes back to detecting it.
 - **`/progress reset`** zeroes this session's numbers so it counts from now. Other sessions keep theirs.
 
 ## The phases
@@ -179,7 +185,31 @@ Everything on the card moves while Claude works, not only when it finishes:
 ## Limits
 
 - **Context** fills as the conversation grows. Near 100%, Claude Code compacts (summarizes) the conversation, so a full bar means a compaction is coming.
-- **Session (5h)** and **Weekly (7d)** are your Pro/Max plan's usage windows, as Claude Code last read them, with a countdown to each reset. They appear after the first reply. If you use an API key, there are no plan limits to show.
+- **Session (5h)** and **Weekly (7d)** are your plan's usage windows, as Claude Code last read them, with a countdown to each reset. Which ones show depends on your plan ([below](#plans)). Before the first reply they read `after the first reply`. With an API key there are no plan limits to show.
+
+## Plans
+
+The limits differ by plan, so the card shows your plan and only the windows it has:
+
+| Plan | 5-hour session limit | Weekly limit | Notes |
+| --- | --- | --- | --- |
+| Free | limited | limited | no Claude Code |
+| Pro | yes (1×) | yes (1×) | the baseline |
+| Max | yes (5× Pro) | yes (5× Pro) | plus a separate weekly Fable limit |
+| Ultra | **none** | yes (10× Pro) | plus a separate weekly Fable limit. No 5-hour limit for verified accounts. |
+| Team | per seat | per seat | standard seat: more than Pro. Premium seat: 5× a standard seat. |
+| Enterprise | — | — | usage at API rates. Admins set spend limits. |
+| API key | — | — | billed per token, no plan limits |
+
+From [claude.com/pricing](https://claude.com/pricing) and Anthropic's [Claude Code plan article](https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-or-max-plan), checked 2026-12-04.
+
+**How the plan is found:**
+1. **What you set** with `/progress plan <name>`. Use `custom` for a plan with its own limits: the card then shows whatever windows Claude Code reports.
+2. **How you sign in.** An API key or a cloud provider means no plan.
+3. **Your account record** in Claude Code's config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`). The plugin reads only the plan type and the rate-limit tier from it. Ultra and Max share the type `claude_max`, and the tier tells them apart: Ultra is on `max_20x`. No credentials are read.
+4. **The welcome banner** (`Claude Pro`, `Claude Max`, …) as a last resort. It can't tell Ultra from Max.
+
+**What Claude Code reports always wins over the table.** If an Ultra account still gets a 5-hour window (an account not yet verified has a temporary one), the gauge shows, marked `temporary`. Windows the table doesn't list, such as a weekly Fable limit, show as soon as Claude Code reports them.
 
 ## Install
 

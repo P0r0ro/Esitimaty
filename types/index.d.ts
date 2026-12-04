@@ -78,6 +78,16 @@ export type SessionRecord = {
   byModel: ByModel
 }
 
+/** A Claude plan, as hooks/plans.ts describes it. */
+export type PlanId = 'free' | 'pro' | 'max' | 'ultra' | 'team' | 'enterprise' | 'api' | 'custom' | 'unknown'
+
+/** The plan the session bills to, and how it was found. */
+export type PlanState = {
+  id: PlanId
+  /** `set`: /progress plan; `account`: the login's account record; `banner`: the welcome banner; `login`: no plan (API key, cloud). */
+  source: 'set' | 'account' | 'banner' | 'login' | 'none'
+}
+
 /** The project's other saved sessions, added up. */
 export type ProjectTotals = {
   sessions: number
@@ -99,6 +109,7 @@ declare module 'claude-code' {
       model: string
       effort: string
       fast: boolean
+      plan: Shaped<PlanState>
       now: number
     }
   }

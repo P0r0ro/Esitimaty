@@ -10,6 +10,7 @@ import type {
 } from 'claude-code'
 
 import { phaseOf, phaseOfCommand } from '../hooks/classify'
+import { limitRows, planOfAccount, planOfLabel, PLANS } from '../hooks/plans'
 import { costOf, displayName, modelKey } from '../hooks/pricing'
 
 // The test runner provides a console; the plugin's own environment has none.
@@ -116,6 +117,9 @@ async function finish($: Turns, fields: TurnCompleteInput) {
 // The /fast setting the simulated settings hold.
 const settings = { fastMode: false }
 
+// How the simulated session signs in, and the account record in its global config.
+const login: { kind: string; account: Record<string, unknown> | null } = { kind: 'none', account: null }
+
 // Which session Claude Code is on, and the project folder it runs in.
 const where = { id: 'session-1', root: '/work/app' }
 
@@ -130,6 +134,14 @@ function engine(
   where.id = 'session-1'
   where.root = '/work/app'
   settings.fastMode = false
+  login.kind = 'none'
+  login.account = null
+  on('session.identity', () => ({ value: { kind: login.kind } }) as never)
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
+  on('fs.read', (_, e) => {
+    if (e.path === '/home/u/.claude.json' && login.account) return { value: JSON.stringify({ oauthAccount: login.account }) }
+    return { deny: 'no such file' } as never
+  })
   on('settings.read', () => ({ value: { fastMode: settings.fastMode } }) as never)
   on('session.model', () => ({ value: current }))
   on('session.id', () => ({ value: where.id }))
@@ -686,4 +698,109 @@ describe('fast pricing', () => {
     expect(costOf('claude-opus-5-5@fast', t)).toBe(2 * (costOf('claude-opus-5-5', t) ?? 0))
     expect(displayName('claude-opus-5-5@fast')).toBe('Opus 5.5 fast')
   })
+})
+
+// ------------------------------------------------ the plan
+
+describe('plans', () => {
+  test('the account record names the plan; the tier tells Ultra from Max', () => {
+    expect(planOfAccount({ organizationType: 'claude_pro', organizationRateLimitTier: 'default_claude_ai' })).toBe('pro')
+    expect(planOfAccount({ organizationType: 'claude_max', organizationRateLimitTier: 'default_claude_max_5x' })).toBe('max')
+    expect(planOfAccount({ organizationType: 'claude_max', organizationRateLimitTier: 'default_claude_max_20x' })).toBe('ultra')
+    expect(planOfAccount({ organizationType: 'claude_ultra' })).toBe('ultra')
+    expect(planOfAccount({ organizationType: 'claude_team', seatTier: 'premium' })).toBe('team')
+    expect(planOfAccount({ organizationType: 'claude_enterprise' })).toBe('enterprise')
+    expect(planOfAccount({ organizationRateLimitTier: 'default_claude_zero' })).toBe('free')
+    expect(planOfAccount(undefined)).toBe('unknown')
+    expect(planOfLabel('Claude Max')).toBe('max')
+    expect(planOfLabel('Claude API')).toBe('api')
+  })
+
+  test('each plan shows the limits it has', () => {
+    const kinds = (rows: ReturnType<typeof limitRows>) => rows.map(r => `${r.kind}:${r.state}`)
+    // Before any reading: Pro and Max wait for both windows; Ultra has no 5-hour one.
+    expect(kinds(limitRows(PLANS.pro, []))).toEqual(['five_hour:waiting', 'seven_day:waiting'])
+    expect(kinds(limitRows(PLANS.max, []))).toEqual(['five_hour:waiting', 'seven_day:waiting'])
+    expect(kinds(limitRows(PLANS.ultra, []))).toEqual(['five_hour:none', 'seven_day:waiting'])
+    expect(kinds(limitRows(PLANS.api, []))).toEqual([])
+    expect(kinds(limitRows(PLANS.custom, []))).toEqual([])
+    // A reading always wins: an unverified Ultra account's 5-hour window shows, marked temporary.
+    const ultra = limitRows(PLANS.ultra, [{ kind: 'five_hour', percentUsed: 40 }, { kind: 'seven_day', percentUsed: 10 }])
+    expect(ultra.map(r => (r.state === 'reading' ? `${r.kind}:${r.isTemporary}` : r.kind))).toEqual(['five_hour:true', 'seven_day:false'])
+    // Windows a plan doesn't list still show when reported (a Fable weekly, a spend limit).
+    expect(kinds(limitRows(PLANS.custom, [{ kind: 'seven_day_fable', percentUsed: 3 }]))).toEqual(['seven_day_fable:reading'])
+  })
+})
+
+test('an Ultra account shows its plan, no 5-hour limit and its weekly gauge', async ($, on) => {
+  const ledger = { usd: 0 }
+  engine(on, ledger)
+  login.kind = 'claude.ai'
+  login.account = { organizationType: 'claude_max', organizationRateLimitTier: 'default_claude_max_20x', emailAddress: 'x@y.z' }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.measure({
+    context: { tokens: 100_000, window: 1_000_000, percent: 10 },
+    rateLimits: [{ kind: 'seven_day', percentUsed: 12, resetsAt: new Date(1_000_000 + 3 * 86400_000).toISOString() }],
+    cost: { usd: 0 },
+    changed: ['context', 'rateLimits'],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  console.log(card('── Ultra: no 5-hour limit', await ui.drawn()))
+  expect((await ui.find({ type: 'Text', text: /^Ultra$/ }))?.text).toBe('Ultra')
+  expect((await ui.find({ type: 'Text', text: /10× Pro every week · no 5-hour limit/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^none on Ultra$/ }))?.text).toBe('none on Ultra')
+  expect((await ui.find({ type: 'Text', text: /^12%$/ }))?.text).toBe('12%')
+  await ui.unmount()
+
+  const text = await progressText($ as never)
+  expect(/^Plan +Ultra +\(10× Pro every week · no 5-hour limit; from your Claude account\)$/m.test(text)).toBe(true)
+  expect(/^  Session \(5h\) +none on Ultra$/m.test(text)).toBe(true)
+  expect(/^  Weekly \(7d\) +12%/m.test(text)).toBe(true)
+})
+
+test('a Pro account waits for both windows, and /progress plan overrides then restores the plan', async ($, on) => {
+  const ledger = { usd: 0 }
+  engine(on, ledger)
+  login.kind = 'claude.ai'
+  login.account = { organizationType: 'claude_pro', organizationRateLimitTier: 'default_claude_ai' }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  let text = await progressText($ as never)
+  expect(/^Plan +Pro /m.test(text)).toBe(true)
+  expect(/^  Session \(5h\) +no reading yet$/m.test(text)).toBe(true)
+  expect(/^  Weekly \(7d\) +no reading yet$/m.test(text)).toBe(true)
+
+  const run = (args: string) =>
+    $.command.run({ command: 'progress', args, origin: { kind: 'composer' }, presentation: 'text' } as never)
+  expect(((await run('plan ultra')).text ?? '').startsWith('Plan: Ultra (set with /progress plan)')).toBe(true)
+  text = await progressText($ as never)
+  expect(/^  Session \(5h\) +none on Ultra$/m.test(text)).toBe(true)
+  expect(((await run('plan nonsense')).text ?? '').startsWith('Unknown plan "nonsense"')).toBe(true)
+  expect(((await run('plan auto')).text ?? '').startsWith('Plan: Pro (from your Claude account)')).toBe(true)
+})
+
+test('an API-key session has no plan limits', async ($, on) => {
+  const ledger = { usd: 0 }
+  engine(on, ledger)
+  login.kind = 'api-key'
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^API$/ }))?.text).toBe('API')
+  expect((await ui.find({ type: 'Text', text: /No plan limits: an API key is billed per token/ })) !== undefined).toBe(true)
+  await ui.unmount()
+})
+
+test('with no account record, the welcome banner names the plan', async ($, on) => {
+  const ledger = { usd: 0 }
+  const clock = engine(on, ledger)
+  login.kind = 'claude.ai'
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const banner = await $.ui.mount({
+    plugin: 'esitimaty', component: 'Welcome', surface: 'terminal',
+    props: { version: '2.1.333', model: 'Opus 5.5', plan: 'Claude Max', cwd: '/', agent: null },
+  } as never)
+  await banner.drawn()
+  await banner.unmount()
+  await clock.advance(1_000) // the clock takes the banner's label up
+  const bannerText = await progressText($ as never)
+  expect(/^Plan +Max +\(5× Pro every 5 hours and every week; from the welcome banner\)$/m.test(bannerText)).toBe(true)
 })

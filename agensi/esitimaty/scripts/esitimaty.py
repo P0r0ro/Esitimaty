@@ -63,6 +63,74 @@ EFFORT_NOTE = "Sets how many tokens Claude spends, not their price. They are alr
 FAST_MULTIPLIER = 2
 FAST_SUFFIX = "@fast"
 
+# --------------------------------------------------------------------------
+# Plans and the usage limits each has (claude.com/pricing and the support article
+# "Use Claude Code with your Pro, Max, or Ultra plan", checked 2026-12-04).
+# fiveHour / weekly: True, False, or None (unknown: no published figure).
+# --------------------------------------------------------------------------
+PLANS = {
+    "free": {"name": "Free", "summary": "limited usage every 5 hours and every week", "five_hour": True, "weekly": True},
+    "pro": {"name": "Pro", "summary": "5-hour and weekly limits (1x baseline)", "five_hour": True, "weekly": True},
+    "max": {"name": "Max", "summary": "5x Pro every 5 hours and every week", "five_hour": True, "weekly": True, "fable_weekly": True},
+    "ultra": {"name": "Ultra", "summary": "10x Pro every week, no 5-hour limit", "five_hour": False, "weekly": True, "fable_weekly": True},
+    "team": {"name": "Team", "summary": "per-seat limits set by the seat type", "five_hour": None, "weekly": None},
+    "enterprise": {"name": "Enterprise", "summary": "usage at API rates, admin spend limits", "five_hour": None, "weekly": None},
+    "api": {"name": "API", "summary": "billed per token, no plan limits", "five_hour": False, "weekly": False},
+    "custom": {"name": "Custom", "summary": "limits as Claude Code reports them", "five_hour": None, "weekly": None},
+}
+
+
+def plan_of_account(a):
+    """The plan from Claude Code's account record. Max and Ultra are both
+    `claude_max`: the rate-limit tier tells them apart (Ultra is `max_20x`)."""
+    if not isinstance(a, dict):
+        return None
+    kind = str(a.get("organizationType") or "").lower()
+    tier = f"{a.get('userRateLimitTier') or ''} {a.get('organizationRateLimitTier') or ''}".lower()
+    if "enterprise" in kind:
+        return "enterprise"
+    if "team" in kind:
+        return "team"
+    if "ultra" in kind or "max_20x" in tier or "ultra" in tier:
+        return "ultra"
+    if "max" in kind or "max" in tier:
+        return "max"
+    if "pro" in kind or re.search(r"\bdefault_claude_ai\b", tier):
+        return "pro"
+    if "free" in kind or "zero" in tier:
+        return "free"
+    return None
+
+
+def detect_plan():
+    """Read ONLY the plan fields of the account record in Claude Code's global
+    config (~/.claude.json, or $CLAUDE_CONFIG_DIR/.claude.json). No credentials."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home())
+    try:
+        with open(Path(base) / ".claude.json", encoding="utf-8") as f:
+            account = (json.load(f) or {}).get("oauthAccount")
+    except (OSError, ValueError):
+        return None
+    return plan_of_account(account)
+
+
+def plan_limits_line(pid):
+    p = PLANS[pid]
+    if pid == "api":
+        return "no plan limits"
+    if p["five_hour"] is None:
+        return "as Claude Code reports them"
+    # Only the limits that apply; a missing one (Ultra's 5-hour) is in the summary.
+    parts = []
+    if p["five_hour"]:
+        parts.append("5-hour")
+    if p["weekly"]:
+        parts.append("weekly")
+    if p.get("fable_weekly"):
+        parts.append("Fable weekly")
+    return " · ".join(parts)
+
+
 _MODEL_RE = re.compile(r"(fable|mythos|opus|sonnet|haiku)[-\s_]?(\d)(?:[-.](\d{1,2})(?!\d))?", re.I)
 
 
@@ -542,6 +610,7 @@ def main(argv=None):
     ap.add_argument("--since", help="only sessions that started on/after this date (YYYY-MM-DD)")
     ap.add_argument("--idle-cap", type=float, default=30, help="minutes of silence treated as a break (default 30)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of the card")
+    ap.add_argument("--plan", choices=sorted(PLANS), help="the Claude plan, when it can't be detected (pro, max, ultra, ...)")
     a = ap.parse_args(argv)
 
     pdir = project_dir_for(os.path.abspath(a.cwd))
@@ -572,11 +641,27 @@ def main(argv=None):
         title = "Progress"
 
     agg = totals(sessions)
+    plan_id, plan_source = (a.plan, "set with --plan") if a.plan else (detect_plan(), "from your Claude account")
+    if plan_id is None:
+        plan_id, plan_source = None, "not detected"
     if a.json:
-        print(json.dumps(to_json(sessions, agg), indent=2))
+        out = to_json(sessions, agg)
+        out["plan"] = None if plan_id is None else {
+            "id": plan_id, "name": PLANS[plan_id]["name"], "summary": PLANS[plan_id]["summary"],
+            "source": plan_source, "five_hour_limit": PLANS[plan_id]["five_hour"],
+            "weekly_limit": PLANS[plan_id]["weekly"], "fable_weekly_limit": bool(PLANS[plan_id].get("fable_weekly")),
+        }
+        print(json.dumps(out, indent=2))
         return 0
 
     extra = []
+    plan_rows = [] if not plan_id else [
+        ("Plan", PLANS[plan_id]["name"]),
+        (PLANS[plan_id]["summary"][:38],),
+        ("Limits", plan_limits_line(plan_id)),
+    ]
+    if len(sessions) != 1:
+        extra += plan_rows
     if len(sessions) == 1:
         s = sessions[0]
         if s["model"]:
@@ -587,6 +672,7 @@ def main(argv=None):
                 if s["fast"]:
                     r = {key: (v * FAST_MULTIPLIER if isinstance(v, (int, float)) else v) for key, v in r.items()}
                 extra.append((f"${r['input']:g} in · ${r['output']:g} out · ${r['cache_read']:g} cache / 1M",))
+        extra += plan_rows
         if s["fast_responses"]:
             extra.append(("Fast mode", f"{'on' if s['fast'] else 'off'} · {FAST_MULTIPLIER}× rates"))
             extra.append((f"{s['fast_responses']} of {s['responses']} responses ran fast",))

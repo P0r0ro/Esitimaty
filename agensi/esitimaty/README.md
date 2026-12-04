@@ -26,6 +26,8 @@ Ask Claude *"how much did this cost?"*, *"how long did this project take?"* or
 ## What it reports
 
 - **Model** in use and its price per million tokens
+- **Plan** you're on (Pro, Max, Ultra, Team, Enterprise or API) and which limits it has.
+  Ultra, for example, has no 5-hour limit, only a weekly one.
 - **Effort** level Claude is running at. Effort changes how many tokens Claude uses, not
   their price, so the cost already reflects it.
 - **Fast mode**, when it was used: those responses are priced at 2× every rate and listed
@@ -54,6 +56,7 @@ Ask in plain words, or run `/esitimaty` with an optional argument:
 | `/esitimaty sessions` | each session listed, with a total |
 | `/esitimaty since 2026-11-01` | only work since that date |
 | `/esitimaty <session id>` | one past session |
+| *"I'm on Ultra"* | the report with `--plan ultra`, when the plan isn't detected |
 
 ## Accuracy
 
@@ -66,7 +69,8 @@ prices. On real sessions the two agree to the cent. See
 ## Privacy and safety
 
 The script reads only your local Claude Code logs (`~/.claude/projects/`, or
-`$CLAUDE_CONFIG_DIR`). It makes no network requests and writes nothing.
+`$CLAUDE_CONFIG_DIR`), plus the plan type and rate-limit tier from `~/.claude.json`. It
+never reads credentials, makes no network requests and writes nothing.
 
 ## Want the full feature set? Install the plugin
 
